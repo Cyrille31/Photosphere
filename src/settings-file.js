@@ -86,8 +86,8 @@ export async function listBackups() {
   return (await db.getSetting(BACKUP_KEY)) || [];
 }
 
-export function settingsBlob(photos, plan = null) {
-  return new Blob([JSON.stringify(buildSettings(photos, plan), null, 1)], { type: 'application/json' });
+export function settingsBlob(photos, plan = null, extra = null) {
+  return new Blob([JSON.stringify({ ...buildSettings(photos, plan), ...(extra || {}) }, null, 1)], { type: 'application/json' });
 }
 
 // Applique un fichier de réglages aux photos de la bibliothèque, reconnues par leur nom de fichier.

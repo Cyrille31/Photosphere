@@ -319,6 +319,11 @@ ul.backups li { padding: 6px 0; border-bottom: 1px solid rgba(127,127,127,.3); }
 .plan-roompanel .row2 { display: flex; gap: 6px; justify-content: space-between; }
 .ws-block { border: 1px solid rgba(127,140,180,.25); border-radius: 12px; padding: 10px 14px; margin: 10px 0; }
 .ws-block h3 { margin: 2px 0 6px; font-size: 15px; }
+.lib-list { list-style: none; padding: 0; margin: 10px 0; max-height: 50vh; overflow: auto; }
+.lib-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; border: 1px solid rgba(127,140,180,.25); border-radius: 10px; padding: 8px 12px; margin: 6px 0; }
+.lib-row.current { border-color: var(--accent, #4a8cff); }
+.lib-info { flex: 1 1 220px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.lib-info b { overflow-wrap: anywhere; }
 .ed-video-cue { position: absolute; transform: translate(-50%, -50%); padding: 4px 10px; border-radius: 14px; background: rgba(229,72,77,.92); color: #fff; font: 700 13px system-ui, sans-serif; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5); pointer-events: none; white-space: nowrap; }
 
 .lib-head { position: sticky; top: var(--topbar-h, 60px); z-index: 9; background: var(--bg); padding-top: 8px; margin-top: -8px; box-shadow: 0 6px 10px -8px rgba(0,0,0,.6); }

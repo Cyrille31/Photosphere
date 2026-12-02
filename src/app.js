@@ -5,6 +5,7 @@ import { createPlayer } from './player.js';
 import { openEditor } from './editor.js';
 import { openPlan } from './plan.js';
 import * as ws from './workspace.js';
+import * as libs from './libraries.js';
 import { exportTourHtml, exportJpegZip, exportProject, importProject } from './tour-export.js';
 import { toast, escapeHtml, dialog, matchesSearch } from './ui.js';
 import { CALIB_VERSION } from './calibrate.js';
@@ -134,7 +135,7 @@ async function confirmSettingsLoad(data, file) {
   if (settingsSignature(mine) === settingsSignature(theirs)) return 'load';
   let localAt = 0;
   try {
-    localAt = +localStorage.getItem('ps-last-change') || 0;
+    localAt = +localStorage.getItem(db.lastChangeKey()) || 0;
   } catch (e) {
     // inconnue
   }
@@ -213,13 +214,15 @@ async function handleFiles(files) {
   // Un fichier de réglages (photosphere.json) importé avec les photos est appliqué après elles.
   const settingsFiles = [...files].filter(isSettingsFile);
   const images = [...files].filter((f) => !isSettingsFile(f));
+  // Bibliothèque vide (nouveau dossier) : ses réglages s'appliquent sans question aux photos lues.
+  const wasEmpty = !(await db.listPhotos()).length;
   const b = busy(images.length ? 'Import des photos' : 'Chargement des réglages');
   try {
     const { added, skipped } = images.length ? await importFiles(images, b.update) : { added: [], skipped: [] };
     let settingsMsg = '';
     for (const f of settingsFiles) {
       const data = await readSettingsFile(f);
-      const choice = await confirmSettingsLoad(data, f);
+      const choice = wasEmpty ? 'load' : await confirmSettingsLoad(data, f);
       if (choice !== 'load') {
         if (choice === 'keep') await backupData(data, `fichier « ${f.name} » non chargé (version du dossier)`);
         settingsMsg += choice === 'keep' ? `« ${f.name} » non chargé : votre travail est conservé${ws.getStatus().granted ? ' et sera écrit dans le dossier' : ''}. ` : '';
@@ -386,7 +389,8 @@ function importButtons() {
     <button class="btn primary" data-act="import">📂 Importer des photos</button>
     ${supportsFolder ? '<button class="btn" data-act="folder">💾 Carte micro SD (dossier)</button>' : ''}
     <button class="btn" data-act="wireless">📡 Gear 360 sans fil</button>
-    ${ws.isSupported() ? `<button class="btn" data-act="workspace" title="Dossier des photos d’origine, avec enregistrement automatique de photosphere.json">${workspaceLabel()}</button>` : ''}`;
+    ${ws.isSupported() ? `<button class="btn" data-act="workspace" title="Dossier des photos d’origine, avec enregistrement automatique de photosphere.json">${workspaceLabel()}</button>` : ''}
+    ${ws.isSupported() ? '<button class="btn" data-act="switch" title="Passer à un autre dossier de photos : chaque dossier garde sa bibliothèque, et l’on reprend là où l’on s’était arrêté.">🔀 Changer de dossier de travail</button>' : ''}`;
 }
 
 // ---------- dossier de travail ----------
@@ -402,8 +406,47 @@ function refreshWorkspaceButton() {
   if (b) b.innerHTML = workspaceLabel();
 }
 
-async function importFromWorkspace() {
+// Rouvre l'écran d'une reprise (avant route()).
+function resumeAt(resume) {
+  if (!resume) return;
+  const hash = libs.hashFromResume(resume, state.photos);
+  if (resume.view && hash !== '#/' && hash !== '#/plan') {
+    state.lastView = resume.view;
+    // Éditeur : la vue (et l'onglet) s'appliquent comme lors d'un passage d'une photo à l'autre.
+    if (resume.screen === 'editor') state.editorNav = true;
+  }
+  history.replaceState(null, '', location.pathname + location.search + hash);
+}
+
+// Dossier ouvert pour la première fois (ou après avoir libéré l'espace) : ses photos sont lues, son
+// photosphere.json appliqué, puis on reprend là où il indique qu'on s'était arrêté (autre PC).
+async function openFolderContent() {
+  if (!ws.getStatus().granted) await ws.reconnect().catch(() => {});
+  if (!ws.getStatus().granted) return toast(`Cliquez « 📁 Reconnecter » pour lire les photos du dossier « ${ws.getStatus().name} ».`, true, 10000);
   const files = await ws.listFiles();
+  // Lu avant l'import : l'enregistrement automatique va réécrire le fichier.
+  const json = files.find((f) => f.name === SETTINGS_FILE_NAME);
+  let resume = null;
+  try {
+    resume = json ? JSON.parse(await json.text()).resume : null;
+  } catch (e) {
+    resume = null;
+  }
+  // Noté tout de suite dans la bibliothèque : l'enregistrement automatique le garde dans le fichier.
+  if (resume) await db.putSetting('resume', resume);
+  await importFromWorkspace(files);
+  await rememberLibrary();
+  if (!resume) return;
+  state.photos = await db.listPhotos();
+  const hash = libs.hashFromResume(resume, state.photos);
+  if (hash === '#/') return;
+  if (resume.view) state.lastView = resume.view;
+  if (resume.screen === 'editor') state.editorNav = true;
+  location.hash = hash;
+}
+
+async function importFromWorkspace(listed = null) {
+  const files = listed || (await ws.listFiles());
   if (!files.length) return toast('Aucune photo JPEG trouvée dans ce dossier.', true);
   await handleFiles(files);
   await renamePendingFiles();
@@ -484,6 +527,141 @@ async function renamePendingFiles({ report = false } = {}) {
   if (done) await refresh();
 }
 
+// ---------- bibliothèques (une par dossier de travail) ----------
+// Registre : dossier lié, nombre de photos, date d'utilisation de la bibliothèque active.
+async function rememberLibrary(extra = {}) {
+  const s = ws.getStatus();
+  state.library = await libs.updateLibrary(state.library.id, {
+    name: s.linked ? s.name : '',
+    handle: ws.linkedHandle(),
+    photos: state.photos.length,
+    lastUsed: Date.now(),
+    freed: false,
+    ...extra,
+  });
+}
+
+// Endroit où l'on s'est arrêté : écran, photo (nom de fichier), direction de la vue, onglet de l'éditeur.
+// Gardé dans la bibliothèque, dans le registre et (à l'enregistrement suivant) dans photosphere.json.
+// La bibliothèque ne remplace pas un écran de travail : c'est de là qu'on change de dossier, et l'on
+// veut retrouver la photo (ou le plan) sur laquelle on travaillait.
+async function saveResume(hash = location.hash, view) {
+  if (!state.library) return;
+  if (view === undefined) {
+    try {
+      view = active && active.currentView ? active.currentView() : state.lastView;
+    } catch (e) {
+      view = state.lastView;
+    }
+  }
+  let resume = libs.resumeFromHash(hash, state.photos, view);
+  if (resume.screen === 'library') {
+    const prev = await db.getSetting('resume');
+    if (prev && prev.screen !== 'library' && libs.hashFromResume(prev, state.photos) !== '#/') resume = prev;
+  }
+  await db.putSetting('resume', resume);
+  await libs.updateLibrary(state.library.id, { resume, photos: state.photos.length, lastUsed: Date.now() });
+}
+
+// Passe à une autre bibliothèque : le dossier en cours est enregistré, puis la page repart sur l'autre
+// base (aucune écriture croisée possible). importNew : photos à lire dans le dossier (nouvelle
+// bibliothèque, ou espace libéré).
+async function switchToLibrary(lib, { importNew = false } = {}) {
+  // L'accès au dossier se demande dans le clic (le navigateur l'exige).
+  if (lib.handle && !(await ws.requestAccess(lib.handle))) return toast(`Accès au dossier « ${lib.name} » refusé.`, true);
+  const b = busy('Changement de dossier de travail');
+  b.update(0, 0, '');
+  try {
+    await saveResume();
+    await ws.saveNow();
+  } catch (e) {
+    console.error(e);
+  }
+  await ws.detach();
+  libs.setActiveLibraryId(lib.id);
+  try {
+    sessionStorage.setItem('ps-switched', lib.id);
+    if (importNew || lib.freed) localStorage.setItem('ps-import-pending', lib.id);
+  } catch (e) {
+    // pas de reprise automatique
+  }
+  location.replace(location.pathname + location.search);
+}
+
+// Nouveau dossier : bibliothèque vide (mêmes réglages de l'application), photos lues à l'ouverture.
+async function openNewFolder() {
+  const h = await window.showDirectoryPicker({ id: 'photosphere', mode: 'readwrite' });
+  const known = await libs.findByHandle(h);
+  if (known) {
+    if (known.id === state.library.id) return toast(`« ${h.name} » est déjà le dossier de travail.`);
+    return switchToLibrary(known);
+  }
+  // Bibliothèque vide sans dossier : elle prend simplement ce dossier.
+  if (!ws.getStatus().linked && !state.photos.length) {
+    await ws.link(h);
+    await rememberLibrary();
+    return importFromWorkspace();
+  }
+  const id = libs.newLibraryId();
+  const lib = await libs.updateLibrary(id, { name: h.name, handle: h, lastUsed: Date.now(), photos: 0, appSettings: state.settings });
+  return switchToLibrary(lib, { importNew: true });
+}
+
+// Fenêtre « Changer de dossier de travail » : dossiers déjà utilisés (chacun avec sa bibliothèque) et
+// « Ouvrir un autre dossier… ».
+async function showLibraries() {
+  await rememberLibrary();
+  const list = (await libs.listLibraries()).filter((l) => l.id === state.library.id || l.handle || l.photos);
+  const when = (t) => (t ? new Date(t).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '');
+  const where = { library: 'bibliothèque', viewer: 'visionneuse', editor: 'éditeur', plan: 'plan' };
+  const rows = list
+    .map((l) => {
+      const cur = l.id === state.library.id;
+      const r = l.resume;
+      const resume = r ? `reprise : ${where[r.screen] || 'bibliothèque'}${r.file ? ' — ' + escapeHtml(r.file) : ''}` : '';
+      return `<li class="lib-row${cur ? ' current' : ''}" data-lib="${escapeHtml(l.id)}">
+        <div class="lib-info"><b>📁 ${escapeHtml(l.name || 'Bibliothèque sans dossier')}</b>
+          <span class="note">${cur ? 'dossier en cours' : l.freed ? 'espace libéré : photos à reconvertir' : `${l.photos || 0} photo(s)`}${l.lastUsed ? ' · ' + when(l.lastUsed) : ''}${resume && !cur ? ' · ' + resume : ''}</span></div>
+        ${cur ? '' : `<button class="btn primary small" data-lib-open>Ouvrir</button>${l.freed || !l.handle ? '' : '<button class="btn small" data-lib-free title="Efface du navigateur les photos converties et les reliefs de ce dossier (le dossier lui-même n’est pas touché). Ses photos seront reconverties à la prochaine ouverture.">🧹 Libérer l’espace</button>'}`}
+      </li>`;
+    })
+    .join('');
+  dialog(
+    `<h2>Changer de dossier de travail</h2>
+    <p class="note">Chaque dossier garde sa propre bibliothèque dans le navigateur (photos converties, réglages, plan, reliefs) : on passe de l’un à l’autre sans reconversion, rien n’est mélangé, et l’on reprend là où l’on s’était arrêté. Le dossier en cours est enregistré avant de changer.</p>
+    <ul class="lib-list">${rows}</ul>
+    <div class="row"><button class="btn" data-lib-new>📂 Ouvrir un autre dossier…</button><button class="btn" data-close>Annuler</button></div>`,
+    (d) => {
+      d.querySelector('[data-lib-new]').addEventListener('click', async () => {
+        try {
+          await openNewFolder();
+          d.close();
+        } catch (e) {
+          if (e.name !== 'AbortError') toast(e.message, true);
+        }
+      });
+      d.querySelectorAll('[data-lib-open]').forEach((b) =>
+        b.addEventListener('click', async () => {
+          const lib = await libs.getLibrary(b.closest('[data-lib]').dataset.lib);
+          if (lib) await switchToLibrary(lib);
+        }),
+      );
+      d.querySelectorAll('[data-lib-free]').forEach((b) =>
+        b.addEventListener('click', async () => {
+          const row = b.closest('[data-lib]');
+          const lib = await libs.getLibrary(row.dataset.lib);
+          if (!lib) return;
+          if (!confirm(`Libérer l’espace de « ${lib.name || 'Bibliothèque sans dossier'} » ?\n\nLes photos converties et les reliefs de ce dossier sont effacés du navigateur (le dossier sur le disque n’est pas touché, ${SETTINGS_FILE_NAME} garde les réglages). Ses photos seront reconverties à la prochaine ouverture.`)) return;
+          await libs.freeLibrary(lib.id);
+          row.querySelector('.note').textContent = 'espace libéré : photos à reconvertir';
+          b.remove();
+          toast('Espace libéré.');
+        }),
+      );
+    },
+  );
+}
+
 // Fenêtre « Dossier de travail » : le dossier sur le disque (lu et tenu à jour automatiquement) et sa
 // copie sur Google Drive (pour le parcours partagé), synchronisée à la demande.
 async function showWorkspace() {
@@ -504,7 +682,7 @@ async function showWorkspace() {
              ${toRename ? `<p class="note">✏ ${toRename} fichier(s) ne portent pas le nom de leur photo. <button class="btn small" data-ws="rename" ${s.granted ? '' : 'disabled'}>Renommer les fichiers</button></p>` : ''}
              <div class="row" style="justify-content:flex-start">
                <button class="btn primary" data-ws="sync" title="Relit le dossier (photos et ${SETTINGS_FILE_NAME}) ; si son contenu diffère du travail en cours, PhotoSphère demande lequel garder. L’enregistrement automatique continue ensuite.">🔄 Synchroniser avec ce dossier</button>
-               <button class="btn" data-ws="link">📂 Changer de dossier…</button>
+               <button class="btn" data-ws="switch" title="Enregistre ce dossier, puis ouvre un autre dossier avec sa propre bibliothèque (rien n’est mélangé) ; on y reprend là où l’on s’était arrêté.">📁 Changer de dossier de travail…</button>
                <button class="btn danger" data-ws="unlink">Délier</button>
              </div>`
           : '<div class="row" style="justify-content:flex-start"><button class="btn primary" data-ws="link">📂 Choisir le dossier des photos</button></div>'
@@ -541,9 +719,20 @@ async function showWorkspace() {
           const act = b.dataset.ws;
           try {
             if (act === 'link') {
-              await ws.link();
+              const h = await window.showDirectoryPicker({ id: 'photosphere', mode: 'readwrite' });
+              // Dossier qui a déjà sa bibliothèque : on y passe (rien n'est mélangé).
+              const known = await libs.findByHandle(h);
+              if (known && known.id !== state.library.id) {
+                d.close();
+                return switchToLibrary(known);
+              }
+              await ws.link(h);
+              await rememberLibrary();
               d.close();
               await importFromWorkspace();
+            } else if (act === 'switch') {
+              d.close();
+              await showLibraries();
             } else if (act === 'sync') {
               if (!ws.getStatus().granted) await ws.reconnect();
               d.close();
@@ -554,6 +743,7 @@ async function showWorkspace() {
               await ws.saveNow();
             } else if (act === 'unlink') {
               await ws.unlink();
+              await libs.updateLibrary(state.library.id, { handle: null, name: '' });
               d.close();
             } else if (act === 'drive') {
               const ci = d.querySelector('[name=gd-client]');
@@ -863,6 +1053,8 @@ async function onAction(act, p, el) {
         return;
       }
       return showWorkspace();
+    case 'switch':
+      return showLibraries();
     case 'wireless':
       return showWirelessHelp();
     case 'menu':
@@ -1137,6 +1329,7 @@ async function openViewer(id, gen = routeGen) {
       },
     });
     active = {
+      currentView: () => player.currentView(),
       dispose() {
         player.dispose();
         revoke();
@@ -1327,13 +1520,24 @@ async function route() {
   const isParcours = location.hash.startsWith('#/parcours');
   // Fixé tout de suite : une conversion en cours s'interrompt dès qu'on ouvre une photo ou le plan.
   state.view = m ? (m[1] === 'view' ? 'viewer' : 'editor') : isPlan ? 'plan' : isParcours ? 'parcours' : 'library';
+  // Écran quitté et direction de sa vue : c'est lui qu'on reprendra si l'on change de dossier.
+  let leaving = null;
   if (active) {
     const a = active;
     active = null;
+    try {
+      if (a.currentView && state.shownHash) leaving = { hash: state.shownHash, view: a.currentView() };
+    } catch (e) {
+      leaving = null;
+    }
     await a.dispose();
   }
   await refresh();
   if (stale(gen)) return;
+  // Écran ouvert retenu pour la reprise (changement de dossier de travail, autre PC).
+  state.shownHash = location.hash;
+  if (state.view !== 'library') saveResume(location.hash, state.lastView).catch(() => {});
+  else if (leaving) saveResume(leaving.hash, leaving.view).catch(() => {});
   if (m && m[1] === 'view') return openViewer(m[2], gen);
   if (m && m[1] === 'edit') return openEditorView(m[2], gen);
   if (isPlan) return openPlanView(gen);
@@ -1388,11 +1592,29 @@ document.addEventListener('dblclick', (e) => {
 });
 
 (async function start() {
-  state.settings = { ...state.settings, ...((await db.getSetting('app')) || {}) };
+  // Bibliothèque du dossier de travail actif (une base par dossier, voir libraries.js).
+  state.library = await libs.activeLibrary().catch(() => ({ id: libs.DEFAULT_ID, dbName: libs.DEFAULT_DB }));
+  db.useDatabase(state.library.dbName);
+  // Nouvelle bibliothèque (ou espace libéré) : le dossier et les réglages viennent du registre.
+  if (state.library.handle && !(await db.getSetting('workspace-handle'))) await db.putSetting('workspace-handle', state.library.handle);
+  const appSettings = (await db.getSetting('app')) || state.library.appSettings;
+  if (appSettings && !(await db.getSetting('app'))) await db.putSetting('app', appSettings);
+  state.settings = { ...state.settings, ...(appSettings || {}) };
   setRoomWord(state.settings.roomWord ?? 2);
   await migratePhotos();
   await ws.init();
   ws.onStatus(refreshWorkspaceButton);
+  let switched = null, importPending = false;
+  try {
+    switched = sessionStorage.getItem('ps-switched');
+    sessionStorage.removeItem('ps-switched');
+    importPending = localStorage.getItem('ps-import-pending') === state.library.id;
+    if (importPending) localStorage.removeItem('ps-import-pending');
+  } catch (e) {
+    // pas de reprise
+  }
+  state.photos = await db.listPhotos();
+  await rememberLibrary().catch(() => {});
   // Dossier lié dont l'accès est à reconfirmer : prévenir (une fois) que rien n'y est enregistré.
   let warnedUnsaved = false;
   ws.onUnsaved(() => {
@@ -1408,8 +1630,12 @@ document.addEventListener('dblclick', (e) => {
   });
   // Copie du travail à chaque ouverture (filet de sécurité).
   backupNow('ouverture de PhotoSphère').catch(() => {});
+  // Retour sur un dossier : là où l'on s'était arrêté (écran, photo, vue, onglet de l'éditeur).
+  if (switched === state.library.id && !importPending) resumeAt((await db.getSetting('resume')) || state.library.resume);
+  window.addEventListener('pagehide', () => saveResume().catch(() => {}));
   // Une conversion interrompue (fermeture de l'onglet) est relancée.
   await route();
+  if (importPending) await openFolderContent();
   processQueue();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     navigator.serviceWorker.register('sw.js').catch(() => {});

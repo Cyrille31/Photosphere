@@ -1472,6 +1472,7 @@ export async function openEditor(container, photo, { photos, onDone, onNavigate,
   }
 
   return {
+    currentView,
     dispose() {
       cancelAnimationFrame(raf);
       thumbUrls.forEach((u) => u && URL.revokeObjectURL(u));

@@ -1218,6 +1218,11 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
   return {
     go,
     playScenario: (s) => startPlayback(s),
+    // Direction de la vue (reprise du travail) : { yaw, pitch } en radians.
+    currentView() {
+      const m = controller.camMatrix();
+      return { yaw: headingOf(m), pitch: Math.asin(Math.max(-1, Math.min(1, m[5]))) };
+    },
     get scenarios() {
       return scnList.slice();
     },

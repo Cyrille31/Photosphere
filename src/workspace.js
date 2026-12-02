@@ -36,6 +36,7 @@ export function onStatus(fn) {
 }
 
 // Poignée du dossier lié (synchronisation vers Google Drive), si l'accès est accordé.
+export const linkedHandle = () => handle;
 export const getHandle = () => (handle && granted ? handle : null);
 
 export function getStatus() {
@@ -69,14 +70,26 @@ export async function init() {
   return getStatus();
 }
 
-export async function link() {
-  const h = await window.showDirectoryPicker({ id: 'photosphere', mode: 'readwrite' });
+export async function link(picked = null) {
+  const h = picked || (await window.showDirectoryPicker({ id: 'photosphere', mode: 'readwrite' }));
   handle = h;
   granted = await permission(h, true);
   await db.putSetting(HANDLE_KEY, h);
   emit();
   return getStatus();
 }
+
+// Avant de passer à un autre dossier : plus aucun enregistrement vers celui-ci depuis cette page
+// (la base va changer ; rien ne doit être écrit dans le mauvais dossier). Le lien reste mémorisé.
+export async function detach() {
+  clearTimeout(saveTimer);
+  if (saving) await saving.catch(() => {});
+  handle = null;
+  granted = false;
+}
+
+// Accès au dossier d'une autre bibliothèque (dans le clic : le navigateur peut le redemander).
+export const requestAccess = (h) => permission(h, true).catch(() => false);
 
 export async function reconnect() {
   if (!handle) return getStatus();
@@ -126,7 +139,9 @@ export async function saveNow() {
   saving = (async () => {
     try {
       const photos = await db.listPhotos();
-      const blob = settingsBlob(photos, await db.getPlanDrawing());
+      // Endroit où l'on s'est arrêté (reprise depuis un autre PC) : écran, photo, vue.
+      const resume = await db.getSetting('resume').catch(() => null);
+      const blob = settingsBlob(photos, await db.getPlanDrawing(), resume ? { resume } : null);
       const fh = await handle.getFileHandle(SETTINGS_FILE_NAME, { create: true });
       const w = await fh.createWritable();
       await w.write(blob);

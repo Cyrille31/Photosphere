@@ -1,7 +1,19 @@
 // Stockage local (IndexedDB) : fiches photo, fichiers (original, converti, vignette), réglages.
 
-const DB_NAME = 'photosphere';
+// Une base par bibliothèque (un dossier de travail) : voir libraries.js ; « photosphere » par défaut.
+let DB_NAME = 'photosphere';
 let dbPromise = null;
+
+// Choisit la base de la bibliothèque active (au démarrage, avant tout accès).
+export function useDatabase(name) {
+  if (name === DB_NAME) return;
+  if (dbPromise) dbPromise.then((d) => d.close()).catch(() => {});
+  dbPromise = null;
+  DB_NAME = name;
+}
+export const databaseName = () => DB_NAME;
+// Date de la dernière modification, propre à chaque bibliothèque.
+export const lastChangeKey = () => (DB_NAME === 'photosphere' ? 'ps-last-change' : 'ps-last-change:' + DB_NAME);
 
 function open() {
   if (!dbPromise) {
@@ -75,7 +87,7 @@ export function onPhotosChanged(fn) {
 function notify() {
   // Date de la dernière modification (affichée si un fichier de réglages risque d'écraser le travail).
   try {
-    localStorage.setItem('ps-last-change', String(Date.now()));
+    localStorage.setItem(lastChangeKey(), String(Date.now()));
   } catch (e) {
     // non mémorisée
   }
