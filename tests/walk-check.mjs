@@ -215,6 +215,56 @@ try {
     check((await dsp('arTrack')) === '', 'fin du suivi par la caméra : retour au casque habituel');
     await p2.close();
   }
+
+  // ---------- fusion des photos d'une pièce : on circule de salon 1 à salon 2 ----------
+  {
+    await db(async (db, ids) => {
+      const { reliefKey } = await import('./src/depth.js');
+      const b = await db.getPhoto(ids.b);
+      await db.putBlob(b.id + ':depth', await db.getBlob(ids.a + ':depth'));
+      await db.putPhoto({ ...b, relief: { kind: 'ai', h: 1.6, key: reliefKey(b.params) } });
+    }, ids);
+    const p3 = await context.newPage();
+    p3.on('pageerror', (e) => errors.push(e.message));
+    const dsq = (k) => p3.evaluate((k) => document.querySelector('.ps-player').dataset[k], k);
+    const wq = async () => ((await dsq('walk')) || '0,0,0').split(',').map(Number);
+    await p3.goto(base + '#/view/' + ids.a);
+    await p3.waitForFunction(() => document.querySelector('.ps-walk') && !document.querySelector('.ps-walk').hidden, null, { timeout: 15000 });
+    await p3.waitForTimeout(500);
+    // ▶ tenu : vers l'est, où a été prise salon 2 (5 m sur le plan).
+    const bb = await p3.locator('.ps-walk [data-walk=r]').boundingBox();
+    await p3.mouse.move(bb.x + bb.width / 2, bb.y + bb.height / 2);
+    await p3.mouse.down();
+    let maxX = 0, mixSeen = 0, fusion = '';
+    const t0 = Date.now();
+    while (Date.now() - t0 < 12000) {
+      await p3.waitForTimeout(150);
+      const w = await wq();
+      const title = await p3.textContent('.ps-title');
+      if (/salon 1/.test(title)) maxX = Math.max(maxX, w[0]);
+      mixSeen = Math.max(mixSeen, +((await dsq('fuseMix')) || 0));
+      fusion = fusion || (await dsq('fusion')) || '';
+      if (/salon 2/.test(title)) break;
+    }
+    await p3.waitForTimeout(300);
+    await p3.mouse.up();
+    const titleB = await p3.textContent('.ps-title');
+    const wB = await wq();
+    check(/salon 2/.test(fusion), `fusion : la photo voisine de la pièce est chargée en avançant vers elle (${fusion})`);
+    check(maxX > 1.5, `fusion : on dépasse 1 m, dans le couloir entre les deux points de prise de vue (${maxX.toFixed(2)} m)`);
+    check(mixSeen > 0.2, `fusion : les deux photos sont mélangées en chemin (part de la voisine jusqu’à ${mixSeen.toFixed(2)})`);
+    check(/salon 2/.test(titleB) && (await dsq('swaps')) === '1' && wB[0] < -1 && wB[0] > -3.2, `passé le milieu, salon 2 devient la photo affichée, sans fondu, à la même position (${wB.join(', ')} m de son point de prise de vue)`);
+    await p3.screenshot({ path: path.join(shots, '03-fusion.png') });
+    // ◀ tenu : retour vers salon 1.
+    const bl = await p3.locator('.ps-walk [data-walk=l]').boundingBox();
+    await p3.mouse.move(bl.x + bl.width / 2, bl.y + bl.height / 2);
+    await p3.mouse.down();
+    const t1 = Date.now();
+    while (Date.now() - t1 < 12000 && !/salon 1/.test(await p3.textContent('.ps-title'))) await p3.waitForTimeout(150);
+    await p3.mouse.up();
+    check(/salon 1/.test(await p3.textContent('.ps-title')) && (await dsq('swaps')) === '2', 'retour : salon 1 redevient la photo affichée');
+    await p3.close();
+  }
 } catch (e) {
   failures++;
   console.error(e);

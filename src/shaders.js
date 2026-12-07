@@ -136,29 +136,43 @@ uniform sampler2D uBgTex;
 uniform vec2 uRelief;       // x : relief disponible (0 / 1), y : couleurs du fond disponibles
 uniform vec3 uEye;          // position de l'œil par rapport au centre de la photo (en hauteurs d'objectif)
 uniform float uDepthView;   // > 0 : colore l'image selon la distance estimée (vérification)
+// Photo voisine de la même pièce (fusion : on circule entre les points de prise de vue). Image
+// équirectangulaire en deux moitiés, relief, couleurs du fond ; uRot2 : repère de la photo affichée →
+// repère de la voisine ; uLevel2 : redressement de la voisine ; uEye2 : œil dans le repère de la voisine
+// (ses hauteurs d'objectif) ; uMix2 : part de la voisine (0 : absente).
+uniform sampler2D uC2A;
+uniform sampler2D uC2B;
+uniform sampler2D uDepth2Tex;
+uniform sampler2D uBg2Tex;
+uniform mat3 uRot2;
+uniform mat3 uLevel2;
+uniform vec3 uEye2;
+uniform float uMix2;
+uniform vec2 uRelief2;
+uniform float uTexSize2;
 out vec4 outColor;
 
 vec2 eqUv(vec3 d) {
   return vec2(atan(d.x, d.z) / (2.0 * PI) + 0.5, 0.5 - asin(clamp(d.y, -1.0, 1.0)) / PI);
 }
-vec2 depth2(vec3 d) { return textureLod(uDepthTex, eqUv(d), 0.0).rg; }
-float sceneDist(vec3 d) { return depth2(d).r; }
+vec2 depthS(sampler2D t, vec3 d) { return textureLod(t, eqUv(d), 0.0).rg; }
+float sceneDist(vec3 d) { return depthS(uDepthTex, d).r; }
 
 // Premier point où le rayon e + t·d passe derrière la scène (couche 0) ou le fond (couche 1) :
 // pas croissants (+25 %), puis dichotomie. -1 : rien touché (au loin).
-float marchLayer(vec3 e, vec3 d, int layer) {
+float marchLayer(sampler2D dt, vec3 e, vec3 d, int layer) {
   float lo = 0.1, t = 0.1;
   for (int i = 0; i < 29; i++) {
     vec3 x = e + t * d;
     float r = length(x);
-    vec2 dd = depth2(x / r);
+    vec2 dd = depthS(dt, x / r);
     if (r >= (layer == 0 ? dd.r : dd.g)) {
       float hi = t;
       for (int k = 0; k < 6; k++) {
         float m = 0.5 * (lo + hi);
         vec3 xm = e + m * d;
         float rm = length(xm);
-        vec2 dm = depth2(xm / rm);
+        vec2 dm = depthS(dt, xm / rm);
         if (rm >= (layer == 0 ? dm.r : dm.g)) hi = m; else lo = m;
       }
       return hi;
@@ -175,21 +189,21 @@ float marchLayer(vec3 e, vec3 d, int layer) {
 // reconstitué : l'objet n'est pas étiré.
 // dir2 / w2 : direction de remplacement (fond) et son poids, progressif sur le bord du contour
 // (anticrénelage) ; useBg : dir2 est dans le fond reconstitué (couleurs extrapolées).
-vec3 reliefDir(vec3 e, vec3 d, out vec3 dir2, out float w2, out bool useBg) {
+vec3 reliefDir(sampler2D dt, float hasBg, vec3 e, vec3 d, out vec3 dir2, out float w2, out bool useBg) {
   useBg = false;
   w2 = 0.0;
   dir2 = d;
-  float t = marchLayer(e, d, 0);
+  float t = marchLayer(dt, e, d, 0);
   if (t < 0.0) return d;
   vec3 x = normalize(e + t * d);
   vec2 uv = eqUv(x);
-  vec2 tx = 1.5 / vec2(textureSize(uDepthTex, 0));
-  vec2 cg = textureLod(uDepthTex, uv, 0.0).rg;
+  vec2 tx = 1.5 / vec2(textureSize(dt, 0));
+  vec2 cg = textureLod(dt, uv, 0.0).rg;
   float c0 = cg.r, g0 = cg.g;
-  float a = textureLod(uDepthTex, uv + vec2(tx.x, 0.0), 0.0).r;
-  float b = textureLod(uDepthTex, uv - vec2(tx.x, 0.0), 0.0).r;
-  float c = textureLod(uDepthTex, uv + vec2(0.0, tx.y), 0.0).r;
-  float f = textureLod(uDepthTex, uv - vec2(0.0, tx.y), 0.0).r;
+  float a = textureLod(dt, uv + vec2(tx.x, 0.0), 0.0).r;
+  float b = textureLod(dt, uv - vec2(tx.x, 0.0), 0.0).r;
+  float c = textureLod(dt, uv + vec2(0.0, tx.y), 0.0).r;
+  float f = textureLod(dt, uv - vec2(0.0, tx.y), 0.0).r;
   float mn = min(min(a, b), min(c, f)), mx = max(max(a, b), max(c, f));
   // Seulement sur un contour franc, là où un fond distinct a été reconstitué (pas sur le bruit).
   if (mx < mn * 1.15 || g0 < c0 * 1.08) return x;
@@ -203,17 +217,27 @@ vec3 reliefDir(vec3 e, vec3 d, out vec3 dir2, out float w2, out bool useBg) {
   vec2 step = normalize(grad + vec2(1e-6, 0.0)) * tx;
   for (int k = 1; k <= 8; k++) {
     vec2 q = uv + step * float(k);
-    if (textureLod(uDepthTex, q, 0.0).r > mx * 0.9) {
+    if (textureLod(dt, q, 0.0).r > mx * 0.9) {
       float lon = (q.x - 0.5) * 2.0 * PI, lat = (0.5 - q.y) * PI;
       dir2 = vec3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
       return x;
     }
   }
   // Sinon : fond reconstitué (distances et couleurs extrapolées).
-  float tb = marchLayer(e, d, 1);
+  float tb = marchLayer(dt, e, d, 1);
   dir2 = tb < 0.0 ? d : normalize(e + tb * d);
-  useBg = uRelief.y > 0.5;
+  useBg = hasBg > 0.5;
   return x;
+}
+
+// Photo voisine (équirectangulaire, redressée par uLevel2).
+vec3 sample2(vec3 dOut, float pixAng) {
+  vec3 d = normalize(uLevel2 * dOut);
+  float u = atan(d.x, d.z) / (2.0 * PI) + 0.5;
+  float v = 0.5 - asin(clamp(d.y, -1.0, 1.0)) / PI;
+  float lod = log2(max(pixAng * uTexSize2 / PI, 1.0));
+  if (u < 0.5) return textureLod(uC2A, vec2(u * 2.0, v), lod).rgb;
+  return textureLod(uC2B, vec2(u * 2.0 - 1.0, v), lod).rgb;
 }
 
 vec3 dirFromLonLat(float lon, float lat) {
@@ -246,9 +270,23 @@ void main() {
   float w2 = 0.0;
   vec3 ray = dir; // rayon de l'œil (avant le relief)
   bool reliefOn = uViewMode == 0 && uRelief.x > 0.5 && dot(uEye, uEye) > 0.0;
-  if (reliefOn) dir = reliefDir(uEye, dir, dir2, w2, useBg);
+  if (reliefOn) dir = reliefDir(uDepthTex, uRelief.y, uEye, dir, dir2, w2, useBg);
   vec3 col = sampleSource(dir, pixAng).rgb;
   if (w2 > 0.0) col = mix(col, useBg ? textureLod(uBgTex, eqUv(dir2), 0.0).rgb : sampleSource(dir2, pixAng).rgb, w2);
+  // Fusion avec la photo voisine de la pièce : chacune vue depuis l'œil, mélangées point par point ;
+  // là où l'une n'a pas vu la scène (fond reconstitué derrière un objet), l'autre l'emporte.
+  if (uMix2 > 0.0 && uViewMode == 0 && uRelief.x > 0.5) {
+    vec3 r2 = normalize(uRot2 * ray);
+    vec3 e2dir = r2;
+    float e2w = 0.0;
+    bool e2bg = false;
+    vec3 d2 = reliefDir(uDepth2Tex, uRelief2.y, uEye2, r2, e2dir, e2w, e2bg);
+    vec3 c2 = sample2(d2, pixAng);
+    if (e2w > 0.0) c2 = mix(c2, e2bg ? textureLod(uBg2Tex, eqUv(e2dir), 0.0).rgb : sample2(e2dir, pixAng), e2w);
+    float wa = (1.0 - uMix2) * (1.0 - 0.85 * w2) + 1e-4;
+    float wb = uMix2 * (1.0 - 0.85 * e2w) + 1e-4;
+    col = (col * wa + c2 * wb) / (wa + wb);
+  }
 
   if (uDepthView > 0.0 && uRelief.x > 0.5) {
     // Proche : rouge, 2 hauteurs : jaune, 5 : vert, au loin : bleu ; lignes tous les ~25 %.

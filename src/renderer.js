@@ -1,9 +1,48 @@
 // Rendu interactif d'une photosphère (vue perspective, vue à plat, stéréo pour casque).
 import { VERT_SRC, VIEW_FRAG_SRC, MAX_HOTSPOTS } from './shaders.js';
 import { compileProgram, createQuad, decodeImage, splitHalves, uploadHalves, deleteSource, setSourceUniforms } from './gl-source.js';
-import { mat3Apply, mat3Transpose, mat3Identity, vecNormalize, dirFromLonLat, lonLatFromDir, DEG } from './math.js';
+import { mat3Apply, mat3Transpose, mat3Identity, vecNormalize, dirFromLonLat, lonLatFromDir, levelMatrix, DEG } from './math.js';
 
 const MAX_RENDER_PIXELS = 4.2e6;
+
+function makeTex(gl) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+const makeFloatTex = (gl) => {
+  const t = makeTex(gl);
+  uploadDepth(gl, t, null);
+  return t;
+};
+const makeColorTex = (gl) => {
+  const t = makeTex(gl);
+  uploadColor(gl, t, null);
+  return t;
+};
+// Relief : RG = distance de la scène, distance du fond caché (hauteurs d'objectif).
+function uploadDepth(gl, tex, depth, bg = null) {
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  if (depth) {
+    const w = Math.round(Math.sqrt(depth.length * 2)), h = w / 2;
+    const rg = new Float32Array(w * h * 2);
+    for (let i = 0; i < w * h; i++) {
+      rg[2 * i] = depth[i];
+      rg[2 * i + 1] = bg ? bg[i] : depth[i];
+    }
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, w, h, 0, gl.RG, gl.FLOAT, rg);
+  } else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, 1, 1, 0, gl.RG, gl.FLOAT, new Float32Array([1, 1]));
+}
+function uploadColor(gl, tex, image) {
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  if (image) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, image);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+}
 
 export class PanoRenderer {
   constructor(canvas, options = {}) {
@@ -186,6 +225,31 @@ export class PanoRenderer {
     gl.uniform1f(u.uGrid, frame.grid ? 1 : 0);
     this.bindRelief();
     gl.uniform1f(u.uDepthView, frame.depthView ? 1 : 0);
+    // Photo voisine (fusion) : frame.mix = { w, rot (repère affiché → voisine) } ; eye.offset2 par œil.
+    const c = this.comp;
+    const mix = frame.mix && c && c.source && c.depth && frame.mode !== 'flat' && this.depth ? frame.mix : null;
+    gl.uniform1f(u.uMix2, mix ? Math.max(0, Math.min(1, mix.w)) : 0);
+    if (mix) {
+      [c.source.textures[0], c.source.textures[1], c.depthTex, c.bgTex].forEach((t, i) => {
+        gl.activeTexture(gl.TEXTURE5 + i);
+        gl.bindTexture(gl.TEXTURE_2D, t);
+      });
+      gl.uniform1i(u.uC2A, 5);
+      gl.uniform1i(u.uC2B, 6);
+      gl.uniform1i(u.uDepth2Tex, 7);
+      gl.uniform1i(u.uBg2Tex, 8);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.uniformMatrix3fv(u.uRot2, false, new Float32Array(mat3Transpose(mix.rot)));
+      gl.uniformMatrix3fv(u.uLevel2, false, new Float32Array(mat3Transpose(c.level)));
+      gl.uniform2f(u.uRelief2, 1, c.bgImage ? 1 : 0);
+      gl.uniform1f(u.uTexSize2, c.source.size);
+    } else {
+      // Unités de texture des échantillonneurs inutilisés : valides, sans rien lier de plus.
+      gl.uniform1i(u.uC2A, 3);
+      gl.uniform1i(u.uC2B, 3);
+      gl.uniform1i(u.uDepth2Tex, 3);
+      gl.uniform1i(u.uBg2Tex, 4);
+    }
     for (const eye of frame.eyes) {
       const [x, y, w, h] = eye.vp;
       gl.viewport(x, y, w, h);
@@ -199,54 +263,87 @@ export class PanoRenderer {
       gl.uniform2f(u.uDistort, d[0], d[1]);
       const e = (this.depth && eye.offset) || [0, 0, 0];
       gl.uniform3f(u.uEye, e[0], e[1], e[2]);
+      const e2 = (mix && eye.offset2) || [0, 0, 0];
+      gl.uniform3f(u.uEye2, e2[0], e2[1], e2[2]);
       gl.uniform1f(u.uRetTan, eye.retTan || 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
     gl.disable(gl.SCISSOR_TEST);
   }
 
+  // ---------- photo voisine (fusion des photos d'une pièce) ----------
+  // Chargée en définition réduite (moitiés de 2048 au plus) : elle complète la photo affichée.
+  async loadCompanion(src, params = {}) {
+    const token = (this.compToken = (this.compToken || 0) + 1);
+    const img = await decodeImage(src, Math.min(this.maxHalf, 2048) * 2);
+    if (token !== this.compToken) return false;
+    const split = splitHalves(img, Math.min(this.maxHalf, 2048));
+    if (img.close) img.close();
+    const gl = this.gl;
+    const source = uploadHalves(gl, split, true);
+    this.clearCompanion(false);
+    const p = params || {};
+    this.comp = { source, params: p, level: levelMatrix(p.yaw || 0, p.pitch || 0, p.roll || 0), depthTex: makeFloatTex(gl), bgTex: makeColorTex(gl), depth: null, depthBg: null, bgImage: null };
+    return true;
+  }
+  setCompanionRelief(depth, bg, bgImage) {
+    const c = this.comp;
+    if (!c) return;
+    c.depth = depth;
+    c.depthBg = bg || null;
+    uploadDepth(this.gl, c.depthTex, depth, bg);
+    c.bgImage = bgImage || null;
+    uploadColor(this.gl, c.bgTex, bgImage);
+  }
+  clearCompanion(cancel = true) {
+    if (cancel) this.compToken = (this.compToken || 0) + 1;
+    const c = this.comp;
+    if (!c) return;
+    const gl = this.gl;
+    deleteSource(gl, c.source);
+    gl.deleteTexture(c.depthTex);
+    gl.deleteTexture(c.bgTex);
+    this.comp = null;
+  }
+  // La voisine devient la photo affichée, et inversement (on est passé plus près d'elle).
+  swapCompanion() {
+    const c = this.comp;
+    if (!c || this.videoState) return false;
+    this.loadToken++;
+    if (!this.depthTex) this.setDepth(null);
+    if (!this.bgTex) this.setBackgroundColor(null);
+    const p = this.params || {};
+    const old = { source: this.source, params: p, level: levelMatrix(p.yaw || 0, p.pitch || 0, p.roll || 0), depthTex: this.depthTex, bgTex: this.bgTex, depth: this.depth, depthBg: this.depthBg, bgImage: this.bgImage };
+    this.source = c.source;
+    this.srcType = 'equirect';
+    this.params = c.params;
+    this.depthTex = c.depthTex;
+    this.bgTex = c.bgTex;
+    this.depth = c.depth;
+    this.depthBg = c.depthBg;
+    this.bgImage = c.bgImage;
+    this.comp = old;
+    return true;
+  }
+
   // Carte de profondeur (voir depth.js) : depth et bg, Float32Array w × h (ligne 0 = latitude +90°,
   // distances en hauteurs d'objectif, bg : fond caché derrière les objets proches), ou null.
   setDepth(depth, bg = null) {
     const gl = this.gl;
-    if (!this.depthTex) {
-      this.depthTex = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, this.depthTex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    } else if (depth === this.depth && bg === this.depthBg) return;
+    if (!this.depthTex) this.depthTex = makeFloatTex(gl);
+    else if (depth === this.depth && bg === this.depthBg) return;
     this.depth = depth || null;
     this.depthBg = bg || null;
-    gl.bindTexture(gl.TEXTURE_2D, this.depthTex);
-    if (depth) {
-      const w = Math.round(Math.sqrt(depth.length * 2)), h = w / 2;
-      const rg = new Float32Array(w * h * 2);
-      for (let i = 0; i < w * h; i++) {
-        rg[2 * i] = depth[i];
-        rg[2 * i + 1] = bg ? bg[i] : depth[i];
-      }
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, w, h, 0, gl.RG, gl.FLOAT, rg);
-    } else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, 1, 1, 0, gl.RG, gl.FLOAT, new Float32Array([1, 1]));
+    uploadDepth(gl, this.depthTex, depth, bg);
   }
 
   // Couleurs du fond extrapolées derrière les objets proches (image équirectangulaire) ou null.
   setBackgroundColor(image) {
     const gl = this.gl;
-    if (!this.bgTex) {
-      this.bgTex = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, this.bgTex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    } else if (image === this.bgImage) return;
+    if (!this.bgTex) this.bgTex = makeColorTex(gl);
+    else if (image === this.bgImage) return;
     this.bgImage = image || null;
-    gl.bindTexture(gl.TEXTURE_2D, this.bgTex);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    if (image) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, image);
-    else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+    uploadColor(gl, this.bgTex, image);
   }
 
   bindRelief() {
@@ -354,6 +451,7 @@ export class PanoRenderer {
 
   dispose() {
     this.disposed = true;
+    this.clearCompanion();
     deleteSource(this.gl, this.source);
     this.source = null;
     const ext = this.gl.getExtension('WEBGL_lose_context');
