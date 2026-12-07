@@ -381,7 +381,8 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
       controller.pitch = 0;
     }
     current = photo;
-    // Nouvelle photo : on se tient à son point de prise de vue.
+    // Nouvelle photo : on se tient à son point de prise de vue (la voisine est oubliée).
+    clearFusion();
     cancelAnimationFrame(walkAnim);
     walk.fill(0);
     xrWalk.fill(0);
@@ -806,12 +807,27 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
       const d = depthAt(current.depthMaps.depth, q.map((v) => v / r));
       if (d > 0) lim = Math.min(lim, Math.max(0, d - WALK_WALL_M / h));
     }
-    if (r > lim) {
-      const k = lim / r;
-      for (let i = 0; i < 3; i++) q[i] *= k;
-      r = lim;
-    }
-    return q;
+    if (r <= lim) return q;
+    const inBall = q.map((v) => (v * lim) / r);
+    // Avec une photo voisine de la pièce : on peut aussi aller jusqu'à elle (couloir entre les deux
+    // points de prise de vue) et se déplacer autour d'elle.
+    const c = comp && comp.ready ? comp : null;
+    if (!c) return inBall;
+    const tB = c.tBm.map((v) => v / h);
+    const L2 = tB[0] * tB[0] + tB[2] * tB[2];
+    const k = Math.max(0, Math.min(1, (q[0] * tB[0] + q[2] * tB[2]) / L2));
+    const proj = [tB[0] * k, 0, tB[2] * k];
+    const off = q.map((v, i) => v - proj[i]);
+    const dSeg = Math.hypot(off[0], off[1], off[2]);
+    const cor = FUSE_CORRIDOR_M / h;
+    if (dSeg <= cor) return q;
+    const toB = q.map((v, i) => v - tB[i]);
+    const dB = Math.hypot(...toB);
+    const rB = WALK_MAX_M / h;
+    if (dB <= rB) return q;
+    const opts = [inBall, proj.map((v, i) => v + (off[i] * cor) / dSeg), tB.map((v, i) => v + (toB[i] * rB) / dB)];
+    const dist = (a) => Math.hypot(a[0] - q[0], a[1] - q[1], a[2] - q[2]);
+    return opts.reduce((a, b) => (dist(b) < dist(a) ? b : a));
   }
   function setWalk(p) {
     const q = walkClamp(p);
@@ -912,6 +928,156 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
   const onBlur = () => walkKeys.clear();
   window.addEventListener('blur', onBlur);
 
+  // ---------- fusion des photos d'une même pièce ----------
+  // Une photo voisine (liée, de la même pièce, avec son relief, placée sur le plan) est chargée dès qu'on
+  // se déplace vers elle : on peut alors circuler jusqu'à son point de prise de vue. Les deux photos
+  // sont vues depuis là où l'on se tient et mélangées (plus de poids à la plus proche ; là où l'une n'a
+  // pas vu la scène, l'autre l'emporte). Passé le milieu, la voisine devient la photo affichée (ses
+  // liens, son nom), sans fondu.
+  // Position relative : direction du lien et distance sur le plan (h.dist) ; orientation : par le lien
+  // retour (la direction de l'une vue de l'autre, à 180° près).
+  const FUSE_MAX_M = 8, FUSE_CORRIDOR_M = 0.6;
+  let comp = null; // { photo, tBm (position de la voisine, m, repère affiché), rot, delta, hB, ready }
+  let headRebase = null; // casque : position à reprendre après un changement de photo affichée
+  let fuseCheck = 0;
+  function fusionCandidates() {
+    if (!current || !walkActive()) return [];
+    const hs = hotspotsOf(current);
+    return hs.flatMap((h) => {
+      const t = byId.get(h.target);
+      if (!t || t === current || h.video || !hasRelief(t) || (t.srcType && t.srcType !== 'equirect')) return [];
+      if (!(h.dist > 0.3 && h.dist < FUSE_MAX_M) || otherRoom(current, t)) return [];
+      const back = (t.hotspots || []).find((x) => x.target === current.id);
+      if (!back) return [];
+      const dir = dirFromLonLat(h.yaw * DEG, 0);
+      const delta = ((back.yaw + 180 - h.yaw) * DEG);
+      return [{ photo: t, tBm: dir.map((v) => v * h.dist), delta, rot: rotY(delta) }];
+    });
+  }
+  function clearFusion() {
+    comp = null;
+    headRebase = null;
+    renderer.clearCompanion();
+    delete root.dataset.fusion;
+  }
+  // Part de la voisine selon la position : 0 près de la photo affichée, 1 près de la voisine.
+  function fuseFraction() {
+    if (!comp || !comp.ready) return 0;
+    const h = reliefScale();
+    const p = walk.map((v) => v * h);
+    const dA = Math.hypot(...p);
+    const dB = Math.hypot(...p.map((v, i) => v - comp.tBm[i]));
+    return dA / (dA + dB + 1e-6);
+  }
+  const fuseWeight = (f) => {
+    const x = Math.max(0, Math.min(1, (f - 0.2) / 0.6));
+    return x * x * (3 - 2 * x);
+  };
+  function applyFusion(frame) {
+    const f = fuseFraction();
+    const w = fuseWeight(f);
+    root.dataset.fuseMix = w.toFixed(2); // (lisible par les tests)
+    if (w <= 0.001) return;
+    const h = reliefScale();
+    frame.mix = { w, rot: comp.rot };
+    frame.eyes.forEach((e) => {
+      const o = e.offset || walk;
+      e.offset = o;
+      e.offset2 = mat3Apply(comp.rot, o.map((v, i) => v * h - comp.tBm[i])).map((v) => v / comp.hB);
+    });
+  }
+  async function loadCompanion(c) {
+    const mine = { ...c, ready: false };
+    comp = mine;
+    const t = c.photo;
+    const get = async (x) => (typeof x === 'function' ? x() : x);
+    try {
+      const src = await get(t.src);
+      if (!t.depthMaps) t.depthMaps = await loadDepthImage(await get(t.depthSrc));
+      if (t.depthBgSrc && !t.depthBgImage) t.depthBgImage = await get(t.depthBgSrc).then(loadImageBitmap).catch(() => null);
+      if (comp !== mine) return;
+      if (!(await renderer.loadCompanion(src, t.params || {}))) return;
+      if (comp !== mine) return renderer.clearCompanion();
+      renderer.setCompanionRelief(t.depthMaps.depth, t.depthMaps.bg, t.depthBgImage || null);
+      mine.hB = reliefMeters(t.relief) || DEFAULT_CAMERA_HEIGHT;
+      mine.ready = true;
+      root.dataset.fusion = fileOf(t);
+      dirty = true;
+    } catch (e) {
+      if (comp === mine) mine.failed = true;
+    }
+  }
+  function fusionTick(now) {
+    if (!current || going || !walkActive()) return;
+    maybeSwap();
+    if (now - fuseCheck < 250) return;
+    fuseCheck = now;
+    const h = reliefScale();
+    const p = walk.map((v) => v * h);
+    const r = Math.hypot(p[0], p[2]);
+    // Rien à charger tant qu'on ne bouge pas (mémoire, réseau).
+    if (r < 0.1 && !comp) return;
+    if (comp && fuseFraction() > 0.05) return; // on est en chemin : on garde celle-ci
+    const cands = fusionCandidates();
+    if (!cands.length) return;
+    const ref = r >= 0.1 ? [p[0] / r, 0, p[2] / r] : walkAxes().fw;
+    const score = (c) => {
+      const n = Math.hypot(c.tBm[0], c.tBm[2]);
+      return (ref[0] * c.tBm[0] + ref[2] * c.tBm[2]) / n;
+    };
+    const best = cands.reduce((a, b) => (score(b) > score(a) ? b : a));
+    if (comp && comp.photo === best.photo) return;
+    if (comp && !comp.failed && score(best) - score(cands.find((c) => c.photo === comp.photo) || best) < 0.3) return;
+    if (score(best) < 0.2) return;
+    loadCompanion(best);
+  }
+  // Plus près de la voisine que de la photo affichée : elle le devient (même position, même regard).
+  function maybeSwap() {
+    if (!comp || !comp.ready || fuseFraction() <= 0.58) return;
+    const A = current, B = comp.photo, hA = reliefScale();
+    const pA = walk.map((v) => v * hA);
+    const pB = mat3Apply(comp.rot, pA.map((v, i) => v - comp.tBm[i])).map((v) => v / comp.hB);
+    if (!renderer.swapCompanion()) return;
+    const delta = comp.delta;
+    const back = mat3Apply(comp.rot, comp.tBm.map((v) => -v));
+    comp = { photo: A, tBm: back, delta: -delta, rot: rotY(-delta), hB: hA, ready: true };
+    root.dataset.fusion = fileOf(A);
+    current = B;
+    cancelAnimationFrame(walkAnim);
+    if (controller.mode === 'gyro' && controller.gyroMat) controller.gyroOffset += delta;
+    else controller.yaw += delta;
+    if (xrOffset !== null) xrOffset += delta;
+    walk[0] = pB[0];
+    walk[1] = pB[1];
+    walk[2] = pB[2];
+    root.dataset.walk = walk.map((v) => (v * reliefScale()).toFixed(2)).join(',');
+    if (xrSession || arSession) {
+      headRebase = pB.slice();
+      xrWalk.fill(0);
+    }
+    comfort.dg = null;
+    reliefFor = B.id;
+    placeHotspots(B);
+    hotAlpha = [];
+    sel = -1;
+    dwell = 0;
+    $('.ps-title').textContent = displayName(B.name);
+    buildLabels();
+    if (onShow) onShow(B);
+    root.dataset.swaps = String(+(root.dataset.swaps || 0) + 1);
+    dirty = true;
+    // Image de la photo en pleine définition (la voisine était chargée en définition réduite).
+    (async () => {
+      try {
+        const src = typeof B.src === 'function' ? await B.src() : B.src;
+        if (current === B) await renderer.load(src, 'equirect', B.params || {});
+        dirty = true;
+      } catch (e) {
+        // on garde la définition réduite
+      }
+    })();
+  }
+
   // Deux yeux (Cardboard) : décalés de ±demi-écart et tournés vers le point regardé. retTan : décalage du
   // rond de visée dans chaque œil pour qu'il paraisse à la distance D (et non à celle du point regardé).
   function comfortEyes(cam, D = null) {
@@ -939,6 +1105,7 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
     scenarioTick(now);
     if (xrSession || arSession) return;
     walkTick(now);
+    fusionTick(now);
     updateGaze(now);
     if (!dirty && controller.mode !== 'gyro') return;
     dirty = false;
@@ -963,6 +1130,7 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
         e.offset = o.map((v, i) => v + walk[i]);
       });
     }
+    applyFusion(frame);
     renderer.draw({
       ...frame,
       hotAlpha: updateHotAlpha(now, frame),
@@ -1105,9 +1273,15 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
           tickHeadTravel();
           if (lastPos && xrHome && walkActive() && (controller.headset.relief ?? 1) > 0) {
             const rot = rotY(controller.gyroOffset);
-            setWalk(mat3Apply(rot, lastPos.map((v, i) => v - xrHome[i])).map((v, i) => v / reliefScale() + xrWalk[i]));
+            const moved = mat3Apply(rot, lastPos.map((v, i) => v - xrHome[i])).map((v) => v / reliefScale());
+            if (headRebase) {
+              for (let i = 0; i < 3; i++) xrWalk[i] = headRebase[i] - moved[i];
+              headRebase = null;
+            }
+            setWalk(moved.map((v, i) => v + xrWalk[i]));
           }
         }
+        fusionTick(now);
         updateGaze(now);
         drawView(now, controller.frame({ w: bl.framebufferWidth, h: bl.framebufferHeight }), bl.framebuffer, window.devicePixelRatio || 1);
       };
@@ -1120,6 +1294,7 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
   }
 
   let xrGaze = null;
+  let xrOffset = null; // cap ajouté à la tête (WebXR) pour garder la direction de la vue
   let xrHome = null; // position de la tête à l'arrivée sur la photo (WebXR)
   const xrWalk = [0, 0, 0]; // part du déplacement venue d'ailleurs (travelling vers une autre photo)
   async function startXR() {
@@ -1133,7 +1308,7 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
       const ref = await session.requestReferenceSpace('local');
       xrSession = session;
       setActive('xr');
-      let offset = null;
+      xrOffset = null;
       xrHome = null;
       session.addEventListener('select', () => {
         if (sel >= 0) follow(sel);
@@ -1155,8 +1330,8 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
         const pose = frame.getViewerPose(ref);
         if (!pose) return;
         const head = toOurs(pose.transform.matrix);
-        if (offset === null) offset = headingOf(controller.camMatrix()) - headingOf(head);
-        const rot = rotY(offset);
+        if (xrOffset === null) xrOffset = headingOf(controller.camMatrix()) - headingOf(head);
+        const rot = rotY(xrOffset);
         xrGaze = mat3Apply(mat3Mul(rot, head), [0, 0, 1]);
         updateGaze(now);
         const hp = pose.transform.position;
@@ -1169,7 +1344,12 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
         if (!xrHome) xrHome = headPos;
         const moved = mat3Apply(rot, headPos.map((v, i) => v - xrHome[i])).map((v) => v / reliefScale());
         const k = (controller.headset.relief ?? 1) > 0 && walkActive() ? 1 : 0;
+        if (k && headRebase) {
+          for (let i = 0; i < 3; i++) xrWalk[i] = headRebase[i] - moved[i];
+          headRebase = null;
+        }
         if (k) setWalk(moved.map((v, i) => v + xrWalk[i]));
+        fusionTick(now);
         const eyes = pose.views.map((view) => {
           const vp = layer.getViewport(view);
           const P = view.projectionMatrix;
@@ -1183,7 +1363,9 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
               : null,
           };
         });
-        renderer.draw({ mode: 'persp', eyes, framebuffer: layer.framebuffer, hotAlpha: updateHotAlpha(now, null), hotSel: sel, dwell, hotSize: (controller.headset.targetSize ?? 2.2) * DEG, reticle: 0 });
+        const xrFrame = { mode: 'persp', eyes };
+        applyFusion(xrFrame);
+        renderer.draw({ ...xrFrame, framebuffer: layer.framebuffer, hotAlpha: updateHotAlpha(now, null), hotSel: sel, dwell, hotSize: (controller.headset.targetSize ?? 2.2) * DEG, reticle: 0 });
       };
       session.requestAnimationFrame(onFrame);
     } catch (e) {
