@@ -101,6 +101,13 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
       <button class="ps-btn ps-video-stop" title="Arrêter la vidéo (retour à l’image)">⏹</button>
       <span class="ps-video-time"></span>
     </div>
+    <div class="ps-walk" hidden title="Se déplacer dans la pièce (aussi : touches Z Q S D ou W A S D)">
+      <button class="ps-btn" data-walk="f" title="Avancer">▲</button>
+      <button class="ps-btn" data-walk="l" title="Pas de côté à gauche">◀</button>
+      <button class="ps-btn ps-walk-home" data-walk="home" title="Revenir à l’endroit de la prise de vue">⊙</button>
+      <button class="ps-btn" data-walk="r" title="Pas de côté à droite">▶</button>
+      <button class="ps-btn" data-walk="b" title="Reculer">▼</button>
+    </div>
     <div class="ps-bottom">
       <button class="ps-btn ps-mode" data-mode="touch" title="Déplacer la vue au doigt ou à la souris">👆<span>Tactile</span></button>
       <button class="ps-btn ps-mode" data-mode="gyro" title="Bouger le téléphone tenu à bout de bras">📱<span>Bout de bras</span></button>
@@ -203,6 +210,7 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
   }
   // Par cible : { dist (m ou null), room (pièce où mène le lien, si c'en est une autre), color }.
   let hotInfo = [];
+  let hotDepths = []; // distance de chaque cible (hauteurs d'objectif), 0 : inconnue
   function placeHotspots(photo) {
     hotInfo = hotspotsOf(photo).map((h) => {
       const t = byId.get(h.target);
@@ -216,7 +224,9 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
     // l'appareil de l'autre photo, et non sur le décor (une porte, ou ce qu'on voit au travers).
     const m = photo.depthMaps && hasRelief(photo) && reliefMeters(photo.relief);
     const list = hotspotsOf(photo).map((h, i) => ({ ...h, scale: targetScale(photo, h), color: hotInfo[i].color, depth: m && hotInfo[i].dist ? hotInfo[i].dist / m : 0 }));
+    hotDepths = list.map((h) => h.depth);
     renderer.setHotspots(list);
+    updateWalkPad();
     root.dataset.hotScales = list.map((h) => h.scale.toFixed(2)).join(','); // (lisible par les tests)
   }
 
@@ -367,6 +377,12 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
       controller.pitch = 0;
     }
     current = photo;
+    // Nouvelle photo : on se tient à son point de prise de vue.
+    cancelAnimationFrame(walkAnim);
+    walk.fill(0);
+    xrWalk.fill(0);
+    root.dataset.walk = '0.00,0.00,0.00';
+    xrHome = null;
     // Mémoire : les cartes de relief décodées ne sont gardées que pour la photo affichée.
     for (const q of photos) {
       if (q === photo) continue;
@@ -387,8 +403,16 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
     if (photo.video && photo.video.autoplay) playVideo(photo);
   }
 
+  // Directions des cibles vues de là où l'on se tient (déplacement dans la pièce : la cible est à sa
+  // distance, son angle change quand on se déplace).
   function hotDirs() {
-    return hotspotsOf(current || { hotspots: [] }).map((h) => dirFromLonLat(h.yaw * DEG, h.pitch * DEG));
+    const depths = hotDepths;
+    return hotspotsOf(current || { hotspots: [] }).map((h, i) => {
+      const d = dirFromLonLat(h.yaw * DEG, h.pitch * DEG);
+      const k = depths[i] || 0;
+      if (!k || !walkActive()) return d;
+      return vecNormalize(d.map((v, j) => v * k - walk[j]));
+    });
   }
 
   function nearestHotspot(dir, maxAng) {
@@ -405,11 +429,19 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
 
   // Suivre un lien : on arrive orienté selon la vue d'arrivée réglée, sinon dos au lien qui ramène
   // à la photo d'où l'on vient (comme si l'on venait de franchir la porte).
-  function follow(i) {
+  async function follow(i) {
     const h = hotspotsOf(current)[i];
     if (!h) return;
     if (play) stopPlayback('Vous avez repris la main : continuez librement.');
     if (h.video) return playVideo(current);
+    // Avec le relief : on avance vers l'autre photo avant de l'ouvrir (travelling, puis fondu).
+    const depth = hotDepths[i];
+    if (walkActive() && depth > 0 && !xrSession) {
+      const dirs = hotDirs();
+      const dm = Math.min(WALK_MAX_M * 0.8, depth * reliefScale() * 0.45);
+      const k = dm / reliefScale();
+      await walkTo(walk.map((v, j) => v + dirs[i][j] * k), 380);
+    }
     let arrive = h.arrive || null;
     if (!arrive) {
       const target = byId.get(h.target);
@@ -744,6 +776,118 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
     root.dataset.reticleDist = (retD * h).toFixed(2);
     return retD;
   }
+  // ---------- déplacement dans la pièce ----------
+  // On se tient à `walk` du point de prise de vue (repère de la photo, en hauteurs d'objectif) : le relief
+  // recalcule la vue depuis là (ce que l'appareil n'a pas vu derrière les objets proches est reconstitué).
+  // Limité à WALK_MAX_M autour du point de prise de vue, et jamais à moins de WALK_WALL_M du décor.
+  const WALK_MAX_M = 1.0, WALK_WALL_M = 0.35, WALK_SPEED_M = 0.9;
+  const walk = [0, 0, 0];
+  const walkKeys = new Set();
+  let walkAnim = 0;
+  const reliefScale = () => (current && reliefMeters(current.relief)) || DEFAULT_CAMERA_HEIGHT;
+  const walkActive = () => !!(renderer.depth && current && hasRelief(current) && current.depthMaps);
+  // Position permise la plus proche de p.
+  function walkClamp(p) {
+    const h = reliefScale();
+    const q = p.slice();
+    // Hauteur : de l'accroupi à la pointe des pieds.
+    q[1] = Math.max(-0.45 / h, Math.min(0.25 / h, q[1]));
+    let r = Math.hypot(q[0], q[1], q[2]);
+    if (r < 1e-6) return q;
+    let lim = WALK_MAX_M / h;
+    if (current && current.depthMaps) {
+      const d = depthAt(current.depthMaps.depth, q.map((v) => v / r));
+      if (d > 0) lim = Math.min(lim, Math.max(0, d - WALK_WALL_M / h));
+    }
+    if (r > lim) {
+      const k = lim / r;
+      for (let i = 0; i < 3; i++) q[i] *= k;
+      r = lim;
+    }
+    return q;
+  }
+  function setWalk(p) {
+    const q = walkClamp(p);
+    if (q.some((v, i) => Math.abs(v - walk[i]) > 1e-7)) dirty = true;
+    walk[0] = q[0];
+    walk[1] = q[1];
+    walk[2] = q[2];
+    root.dataset.walk = walk.map((v) => (v * reliefScale()).toFixed(2)).join(','); // (en mètres, lisible par les tests)
+  }
+  // Vecteurs « devant » et « à droite » à l'horizontale, d'après la vue.
+  function walkAxes() {
+    const m = xrSession && xrGaze ? null : controller.camMatrix();
+    const f = m ? [m[2], 0, m[8]] : [xrGaze[0], 0, xrGaze[2]];
+    const n = Math.hypot(f[0], f[2]) || 1;
+    const fw = [f[0] / n, 0, f[2] / n];
+    return { fw, rt: [fw[2], 0, -fw[0]] };
+  }
+  // Glisse jusqu'à `to` (durée en ms), en douceur.
+  function walkTo(to, dur = 450) {
+    cancelAnimationFrame(walkAnim);
+    const from = walk.slice(), t0 = performance.now();
+    return new Promise((resolve) => {
+      const step = (now) => {
+        const k = Math.min(1, (now - t0) / dur);
+        const e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+        setWalk(from.map((v, i) => v + (to[i] - v) * e));
+        if (k < 1 && !disposed) walkAnim = requestAnimationFrame(step);
+        else resolve();
+      };
+      walkAnim = requestAnimationFrame(step);
+    });
+  }
+  function walkStep(fwd, side, meters = 0.3) {
+    if (!walkActive()) return;
+    takeOver();
+    const { fw, rt } = walkAxes();
+    const k = meters / reliefScale();
+    walkTo(walk.map((v, i) => v + (fw[i] * fwd + rt[i] * side) * k), 260);
+  }
+  // Touches tenues (clavier, pavé) : déplacement continu.
+  let walkLast = 0;
+  function walkTick(now) {
+    if (!walkKeys.size || !walkActive()) {
+      walkLast = 0;
+      return;
+    }
+    const dt = walkLast ? Math.min(0.25, (now - walkLast) / 1000) : 0;
+    walkLast = now;
+    let fwd = 0, side = 0;
+    if (walkKeys.has('f')) fwd += 1;
+    if (walkKeys.has('b')) fwd -= 1;
+    if (walkKeys.has('r')) side += 1;
+    if (walkKeys.has('l')) side -= 1;
+    const { fw, rt } = walkAxes();
+    const k = (WALK_SPEED_M * dt) / reliefScale();
+    setWalk(walk.map((v, i) => v + (fw[i] * fwd + rt[i] * side) * k));
+    dirty = true;
+  }
+  function updateWalkPad() {
+    const pad = $('.ps-walk');
+    if (pad) pad.hidden = !walkActive();
+  }
+  const WALK_KEYS = { z: 'f', w: 'f', s: 'b', q: 'l', a: 'l', d: 'r' };
+  root.querySelectorAll('[data-walk]').forEach((b) => {
+    const k = b.dataset.walk;
+    if (k === 'home') return b.addEventListener('click', () => walkTo([0, 0, 0]));
+    const stop = () => walkKeys.delete(k);
+    b.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      takeOver();
+      walkKeys.add(k);
+      dirty = true;
+    });
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach((t) => b.addEventListener(t, stop));
+  });
+  const onKeyUp = (e) => {
+    const k = WALK_KEYS[String(e.key).toLowerCase()];
+    if (k) walkKeys.delete(k);
+  };
+  window.addEventListener('keyup', onKeyUp);
+  const onBlur = () => walkKeys.clear();
+  window.addEventListener('blur', onBlur);
+
   // Deux yeux (Cardboard) : décalés de ±demi-écart et tournés vers le point regardé. retTan : décalage du
   // rond de visée dans chaque œil pour qu'il paraisse à la distance D (et non à celle du point regardé).
   function comfortEyes(cam, D = null) {
@@ -770,6 +914,7 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
     }
     scenarioTick(now);
     if (xrSession) return;
+    walkTick(now);
     updateGaze(now);
     if (!dirty && controller.mode !== 'gyro') return;
     dirty = false;
@@ -782,6 +927,13 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
       // Inversion (vision en louchant) : l'image de l'œil gauche va à droite, et inversement.
       const swap = !!controller.headset.swapEyes;
       if (eyes) frame.eyes.forEach((e, k) => Object.assign(e, eyes[swap ? 1 - k : k]));
+    }
+    // Déplacement dans la pièce : chaque œil part de là où l'on se tient.
+    if (walkActive() && walk.some((v) => v !== 0)) {
+      frame.eyes.forEach((e) => {
+        const o = e.offset || [0, 0, 0];
+        e.offset = o.map((v, i) => v + walk[i]);
+      });
     }
     renderer.draw({
       ...frame,
@@ -857,6 +1009,8 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
   }
 
   let xrGaze = null;
+  let xrHome = null; // position de la tête à l'arrivée sur la photo (WebXR)
+  const xrWalk = [0, 0, 0]; // part du déplacement venue d'ailleurs (travelling vers une autre photo)
   async function startXR() {
     if (!navigator.xr) return;
     const gl = renderer.gl;
@@ -869,6 +1023,7 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
       xrSession = session;
       setActive('xr');
       let offset = null;
+      xrHome = null;
       session.addEventListener('select', () => {
         if (sel >= 0) follow(sel);
       });
@@ -892,6 +1047,13 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
         const hp = pose.transform.position;
         // WebXR : écart réel des yeux donné par le casque, réduit si besoin pour le confort.
         const xrScale = updateComfort(mat3Mul(rot, head)) ? comfort.half / EYE_HALF_GAP : 0;
+        // Déplacement réel de la tête (casque à suivi de position) : on se déplace dans la pièce, à
+        // l'échelle réelle, depuis l'endroit où l'on était en arrivant sur la photo.
+        const headPos = [hp.x, hp.y, -hp.z];
+        if (!xrHome) xrHome = headPos;
+        const moved = mat3Apply(rot, headPos.map((v, i) => v - xrHome[i])).map((v) => v / reliefScale());
+        const k = (controller.headset.relief ?? 1) > 0 && walkActive() ? 1 : 0;
+        if (k) setWalk(moved.map((v, i) => v + xrWalk[i]));
         const eyes = pose.views.map((view) => {
           const vp = layer.getViewport(view);
           const P = view.projectionMatrix;
@@ -900,7 +1062,9 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
             cam: mat3Mul(rot, toOurs(view.transform.matrix)),
             proj: [1 / P[0], P[8] / P[0], 1 / P[5], P[9] / P[5]],
             // Écart réel des yeux donné par le casque (repère WebXR : z vers l'arrière).
-            offset: xrScale ? mat3Apply(rot, [view.transform.position.x - hp.x, view.transform.position.y - hp.y, -(view.transform.position.z - hp.z)]).map((v) => v * xrScale) : null,
+            offset: xrScale || k
+              ? mat3Apply(rot, [view.transform.position.x - hp.x, view.transform.position.y - hp.y, -(view.transform.position.z - hp.z)]).map((v, i) => v * xrScale + (k ? walk[i] : 0))
+              : null,
           };
         });
         renderer.draw({ mode: 'persp', eyes, framebuffer: layer.framebuffer, hotAlpha: updateHotAlpha(now, null), hotSel: sel, dwell, hotSize: (controller.headset.targetSize ?? 2.2) * DEG, reticle: 0 });
@@ -1185,11 +1349,26 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
   window.addEventListener('resize', onResize);
   // Flèches gauche / droite du clavier : photo précédente / suivante (la direction de vue est conservée).
   const onKey = (e) => {
+    if (e.target.closest && e.target.closest('input, select, textarea')) return;
+    // Déplacement dans la pièce : Z Q S D (AZERTY) ou W A S D (QWERTY), tenues.
+    const wk = !e.ctrlKey && !e.metaKey && !e.altKey && WALK_KEYS[String(e.key).toLowerCase()];
+    if (wk && walkActive()) {
+      e.preventDefault();
+      if (!walkKeys.has(wk)) takeOver();
+      walkKeys.add(wk);
+      dirty = true;
+      return;
+    }
     // Casque : télécommande Bluetooth ou clavier → flèches pour tourner la vue, Entrée pour ouvrir le lien.
     if (controller.stereo && current) {
       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         e.preventDefault();
         return turn(e.key === 'ArrowRight' ? TURN_STEP : -TURN_STEP);
+      }
+      // Haut / bas : un pas en avant ou en arrière (relief).
+      if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && walkActive()) {
+        e.preventDefault();
+        return walkStep(e.key === 'ArrowUp' ? 1 : -1, 0);
       }
       if ((e.key === 'Enter' || e.key === ' ') && sel >= 0) {
         e.preventDefault();
@@ -1232,6 +1411,9 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', onResize);
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      cancelAnimationFrame(walkAnim);
       if (xrSession) xrSession.end().catch(() => {});
       lockScreen(false);
       controller.dispose();
