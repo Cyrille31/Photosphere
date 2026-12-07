@@ -134,6 +134,10 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
       <label>Taille des cibles <output></output><input type="range" name="targetSize" min="1" max="5" step="0.1"></label>
       <label>Les cibles apparaissent quand le regard en est à moins de <output></output><input type="range" name="targetAppear" min="4" max="40" step="1"></label>
       <label class="ps-check"><input type="checkbox" name="swapEyes"> Inverser les images gauche et droite (relief vu en louchant, sans casque)</label>
+      <div class="ps-ar" hidden>
+        <label class="ps-check"><input type="checkbox" name="arTrack"> Suivi de la tête par la caméra (Android, ARCore) : la caméra arrière, qui dépasse du casque, donne la position réelle de la tête ; on se déplace dans la pièce en bougeant vraiment</label>
+        <button class="ps-btn ps-ar-start">📷 Lancer le suivi par la caméra</button>
+      </div>
       <p class="ps-note">Lentilles : les lignes droites doivent rester droites jusqu’au bord. Écartement : chaque œil doit voir le point de visée au centre de sa lentille.</p>
       <div class="ps-presets">
         <button class="ps-btn" data-preset="reset">↺ RAZ (valeurs par défaut)</button>
@@ -436,11 +440,14 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
     if (h.video) return playVideo(current);
     // Avec le relief : on avance vers l'autre photo avant de l'ouvrir (travelling, puis fondu).
     const depth = hotDepths[i];
-    if (walkActive() && depth > 0 && !xrSession) {
+    if (walkActive() && depth > 0) {
       const dirs = hotDirs();
       const dm = Math.min(WALK_MAX_M * 0.8, depth * reliefScale() * 0.45);
       const k = dm / reliefScale();
-      await walkTo(walk.map((v, j) => v + dirs[i][j] * k), 380);
+      const to = dirs[i].map((v) => v * k);
+      // Casque à suivi de position (WebXR, caméra) : le travelling s'ajoute à la position de la tête.
+      if (xrSession || arSession) await travelHead(to, 380);
+      else await walkTo(walk.map((v, j) => v + to[j]), 380);
     }
     let arrive = h.arrive || null;
     if (!arrive) {
@@ -837,6 +844,23 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
       walkAnim = requestAnimationFrame(step);
     });
   }
+  // Travelling quand la position vient de la tête : décalage xrWalk ajouté à celle-ci, calculé à chaque
+  // image de la session (les animations de la page peuvent être suspendues pendant une session WebXR).
+  let headTravel = null;
+  function travelHead(to, dur) {
+    return new Promise((resolve) => (headTravel = { to, dur, t0: performance.now(), resolve }));
+  }
+  function tickHeadTravel() {
+    if (!headTravel) return;
+    const k = Math.min(1, (performance.now() - headTravel.t0) / headTravel.dur);
+    const e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+    for (let j = 0; j < 3; j++) xrWalk[j] = headTravel.to[j] * e;
+    if (k >= 1) {
+      const r = headTravel.resolve;
+      headTravel = null;
+      r();
+    }
+  }
   function walkStep(fwd, side, meters = 0.3) {
     if (!walkActive()) return;
     takeOver();
@@ -913,12 +937,16 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
       $('.ps-video-time').textContent = `${el.currentTime.toFixed(1)} / ${(el.duration || 0).toFixed(1)} s`;
     }
     scenarioTick(now);
-    if (xrSession) return;
+    if (xrSession || arSession) return;
     walkTick(now);
     updateGaze(now);
     if (!dirty && controller.mode !== 'gyro') return;
     dirty = false;
-    const frame = controller.frame();
+    drawView(now, controller.frame(), null, canvas.width / (canvas.clientWidth || 1));
+  }
+
+  // Image de la visionneuse : framebuffer null (écran) ou celui de la session du suivi par la caméra.
+  function drawView(now, frame, framebuffer, dpr) {
     const aim = controller.stereo || controller.mode === 'gyro';
     const ret = aim ? reticleInfo(frame) : null;
     if (frame.stereo) {
@@ -943,10 +971,11 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
       // Smartphone (bout de bras, casque) : cibles plus petites, au cercle plus fin.
       hotSize: controller.stereo ? (controller.headset.targetSize ?? 2.2) * DEG : controller.mode === 'gyro' ? 0.055 : 0.07,
       hotRing: controller.stereo || controller.mode === 'gyro' ? 0.92 : 0.86,
-      reticle: controller.stereo || controller.mode === 'gyro' ? 9 * (canvas.width / canvas.clientWidth) : 0,
+      reticle: controller.stereo || controller.mode === 'gyro' ? 9 * dpr : 0,
       retDir: ret ? ret.dir : null,
       retColor: ret ? ret.color : null,
       retMini: ret ? ret.mini : null,
+      framebuffer,
     });
     placeLabels(frame);
     updateCursor(frame);
@@ -990,6 +1019,11 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
     } else {
       // Plein écran demandé tout de suite, pendant que le geste de l'utilisateur est encore « frais »
       // (sinon le navigateur peut le refuser, et il fallait appuyer deux fois sur « Casque VR »).
+      // Casque avec suivi par la caméra (option) : la session se demande tout de suite, dans le geste.
+      if (mode === 'cardboard' && controller.headset.arTrack && arSupported && (await startAR())) {
+        dirty = true;
+        return;
+      }
       if (mode === 'cardboard') await enterFullscreen(true);
       if (controller.mode !== 'gyro') {
         const ok = await controller.enableGyro();
@@ -1006,6 +1040,83 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
     }
     setActive(mode);
     dirty = true;
+  }
+
+  // ---------- suivi par la caméra (casque type Cardboard, Android avec ARCore) ----------
+  // Méthode de Sideris : une session WebXR « immersive-ar » donne, par la caméra arrière du téléphone
+  // (qui dépasse du casque) et ses capteurs, la position réelle de la tête et son orientation, sans
+  // dérive. Le flux de la caméra n'est pas montré : on dessine par-dessus l'image stéréo habituelle.
+  // On se déplace alors dans la pièce en bougeant vraiment (dans la limite du relief).
+  let arSession = null;
+  let arSupported = false;
+  async function startAR() {
+    if (!navigator.xr || arSession) return false;
+    const gl = renderer.gl;
+    try {
+      const session = await navigator.xr.requestSession('immersive-ar', { optionalFeatures: ['local-floor'] });
+      await gl.makeXRCompatible();
+      const layer = new XRWebGLLayer(session, gl, { alpha: false, framebufferScaleFactor: 0.85 });
+      session.updateRenderState({ baseLayer: layer });
+      let ref;
+      try {
+        ref = await session.requestReferenceSpace('local-floor');
+      } catch (e) {
+        ref = await session.requestReferenceSpace('local');
+      }
+      arSession = session;
+      controller.stereo = true;
+      setActive('cardboard');
+      xrHome = null;
+      // Bouton du casque (il touche l'écran) : ouvre le lien regardé.
+      session.addEventListener('select', () => {
+        if (sel >= 0) follow(sel);
+      });
+      session.addEventListener('end', async () => {
+        arSession = null;
+        if (headTravel) {
+          headTravel.t0 = -1e9;
+          tickHeadTravel();
+        }
+        controller.setExternalOrientation(null);
+        root.dataset.arTrack = '';
+        // Retour au casque habituel (gyroscope).
+        controller.mode = 'touch';
+        await controller.enableGyro();
+        controller.stereo = true;
+        setActive('cardboard');
+        dirty = true;
+      });
+      const toOurs = (m) => [m[0], m[4], -m[8], m[1], m[5], -m[9], -m[2], -m[6], m[10]];
+      let lastPos = null;
+      const onFrame = (now, frame) => {
+        if (!arSession) return;
+        session.requestAnimationFrame(onFrame);
+        const pose = frame.getViewerPose(ref);
+        const bl = session.renderState.baseLayer;
+        if (pose) {
+          controller.setExternalOrientation(toOurs(pose.transform.matrix));
+          // Position : seulement quand la caméra suit vraiment (sinon on garde la dernière).
+          if (!pose.emulatedPosition) {
+            const p = pose.transform.position;
+            lastPos = [p.x, p.y, -p.z];
+            if (!xrHome) xrHome = lastPos;
+          }
+          root.dataset.arTrack = pose.emulatedPosition ? 'lost' : 'ok';
+          tickHeadTravel();
+          if (lastPos && xrHome && walkActive() && (controller.headset.relief ?? 1) > 0) {
+            const rot = rotY(controller.gyroOffset);
+            setWalk(mat3Apply(rot, lastPos.map((v, i) => v - xrHome[i])).map((v, i) => v / reliefScale() + xrWalk[i]));
+          }
+        }
+        updateGaze(now);
+        drawView(now, controller.frame({ w: bl.framebufferWidth, h: bl.framebufferHeight }), bl.framebuffer, window.devicePixelRatio || 1);
+      };
+      session.requestAnimationFrame(onFrame);
+      return true;
+    } catch (e) {
+      toast('Suivi par la caméra indisponible : ' + e.message);
+      return false;
+    }
   }
 
   let xrGaze = null;
@@ -1030,6 +1141,10 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
       session.addEventListener('end', () => {
         xrSession = null;
         xrGaze = null;
+        if (headTravel) {
+          headTravel.t0 = -1e9;
+          tickHeadTravel();
+        }
         setActive(controller.mode);
         dirty = true;
       });
@@ -1049,6 +1164,7 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
         const xrScale = updateComfort(mat3Mul(rot, head)) ? comfort.half / EYE_HALF_GAP : 0;
         // Déplacement réel de la tête (casque à suivi de position) : on se déplace dans la pièce, à
         // l'échelle réelle, depuis l'endroit où l'on était en arrivant sur la photo.
+        tickHeadTravel();
         const headPos = [hp.x, hp.y, -hp.z];
         if (!xrHome) xrHome = headPos;
         const moved = mat3Apply(rot, headPos.map((v, i) => v - xrHome[i])).map((v) => v / reliefScale());
@@ -1308,11 +1424,23 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
   const syncHeadset = () => {
     const sw = hs.querySelector('[name=swapEyes]');
     if (sw) sw.checked = !!controller.headset.swapEyes;
+    hs.querySelector('[name=arTrack]').checked = !!controller.headset.arTrack;
+    hs.querySelector('.ps-ar').hidden = !arSupported;
     hs.querySelectorAll('input[type=range]').forEach((i) => {
       i.value = controller.headset[i.name];
       i.previousElementSibling.textContent = i.name === 'eyeFov' || i.name === 'targetSize' || i.name === 'targetAppear' ? i.value + '°' : i.name === 'sep' ? i.value + ' %' : i.name === 'relief' ? '× ' + i.value : i.value;
     });
   };
+  hs.querySelector('[name=arTrack]').addEventListener('change', (e) => {
+    controller.headset.arTrack = e.target.checked;
+    saveHeadsetSettings(controller.headset);
+  });
+  hs.querySelector('.ps-ar-start').addEventListener('click', async () => {
+    controller.headset.arTrack = true;
+    saveHeadsetSettings(controller.headset);
+    hs.hidden = true;
+    await startAR();
+  });
   hs.querySelector('[name=swapEyes]').addEventListener('change', (e) => {
     controller.headset.swapEyes = e.target.checked;
     saveHeadsetSettings(controller.headset);
@@ -1343,6 +1471,7 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
 
   if (navigator.xr && navigator.xr.isSessionSupported) {
     navigator.xr.isSessionSupported('immersive-vr').then((ok) => ($('.ps-xr').hidden = !ok)).catch(() => {});
+    navigator.xr.isSessionSupported('immersive-ar').then((ok) => (arSupported = !!ok)).catch(() => {});
   }
 
   const onResize = () => (dirty = true);
@@ -1415,6 +1544,7 @@ export function createPlayer(container, { photos, startId, onExit, onEdit, onPla
       window.removeEventListener('blur', onBlur);
       cancelAnimationFrame(walkAnim);
       if (xrSession) xrSession.end().catch(() => {});
+      if (arSession) arSession.end().catch(() => {});
       lockScreen(false);
       controller.dispose();
       renderer.dispose();
