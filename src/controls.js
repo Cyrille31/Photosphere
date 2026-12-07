@@ -189,6 +189,26 @@ export class ViewController {
     return true;
   }
 
+  // Orientation fournie par une autre source (suivi par la caméra, ARCore) à la place des capteurs :
+  // mat (caméra → monde, notre repère) ; le cap de la vue est gardé à la première image.
+  setExternalOrientation(mat) {
+    if (!mat) {
+      this._external = false;
+      return;
+    }
+    if (this._orient) {
+      window.removeEventListener('deviceorientation', this._orient);
+      this._orient = null;
+    }
+    if (!this._external) {
+      const cur = this.camMatrix();
+      this.mode = 'gyro';
+      this.gyroOffset = headingOf(cur) - headingOf(mat);
+    }
+    this.gyroMat = mat;
+    this._external = true;
+  }
+
   disableGyro() {
     if (this._orient) window.removeEventListener('deviceorientation', this._orient);
     this._orient = null;
@@ -212,8 +232,9 @@ export class ViewController {
     return [m[2], m[5], m[8]];
   }
 
-  frame() {
-    const { w, h } = this.renderer.resize();
+  // size : { w, h } d'une autre surface de dessin (suivi par la caméra : image de la session WebXR).
+  frame(size = null) {
+    const { w, h } = size || this.renderer.resize();
     if (this.mode === 'flat') {
       const dpr = w / (this.canvas.clientWidth || 1);
       const base = this._flatBase();

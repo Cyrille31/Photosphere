@@ -157,6 +157,64 @@ try {
   await page.waitForTimeout(500);
   await page.keyboard.up('z');
   check(len(await walkM()) < 0.01, 'sans relief : pas de déplacement');
+
+  // ---------- suivi par la caméra (ARCore), session WebXR « immersive-ar » simulée ----------
+  {
+    const p2 = await context.newPage();
+    p2.on('pageerror', (e) => errors.push(e.message));
+    await p2.addInitScript(() => {
+      localStorage.setItem('ps-headset', JSON.stringify({ arTrack: true }));
+      window.__arPos = { x: 0, y: 0, z: 0 };
+      window.__arEmulated = false;
+      const I = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      window.XRWebGLLayer = class {
+        constructor() {
+          this.framebuffer = null;
+          this.framebufferWidth = 1280;
+          this.framebufferHeight = 640;
+        }
+      };
+      WebGL2RenderingContext.prototype.makeXRCompatible = () => Promise.resolve();
+      WebGLRenderingContext.prototype.makeXRCompatible = () => Promise.resolve();
+      const session = {
+        listeners: {},
+        renderState: {},
+        updateRenderState(r) { this.renderState = r; },
+        async requestReferenceSpace() { return {}; },
+        addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); },
+        requestAnimationFrame(cb) {
+          return requestAnimationFrame((t) => cb(t, { getViewerPose: () => ({ emulatedPosition: window.__arEmulated, transform: { matrix: I, position: { ...window.__arPos } } }) }));
+        },
+        async end() { (this.listeners.end || []).forEach((f) => f()); },
+      };
+      window.__arSession = session;
+      Object.defineProperty(navigator, 'xr', { configurable: true, value: { isSessionSupported: async (m) => m === 'immersive-ar', requestSession: async () => session } });
+    });
+    await p2.goto(base + '#/view/' + ids.a);
+    await p2.waitForFunction(() => document.querySelector('.ps-walk') && !document.querySelector('.ps-walk').hidden, null, { timeout: 15000 });
+    await p2.waitForTimeout(500);
+    await p2.click('.ps-mode[data-mode=cardboard]');
+    await p2.waitForFunction(() => document.querySelector('.ps-player').dataset.arTrack === 'ok', null, { timeout: 10000 });
+    const dsp = (k) => p2.evaluate((k) => document.querySelector('.ps-player').dataset[k], k);
+    // On avance de 40 cm et on se décale de 20 cm à droite (repère WebXR : -z devant, +x à droite).
+    await p2.evaluate(() => (window.__arPos = { x: 0.2, y: 0, z: -0.4 }));
+    await p2.waitForTimeout(600);
+    const wa = (await dsp('walk')).split(',').map(Number);
+    check(Math.abs(len(wa) - Math.hypot(0.2, 0.4)) < 0.03 && Math.abs(wa[1]) < 0.01, `caméra (ARCore) : la tête avance de 40 cm et se décale de 20 cm → déplacement dans la pièce (${wa.join(', ')} m)`);
+    // Suivi perdu (position estimée) : on garde la dernière position connue.
+    await p2.evaluate(() => {
+      window.__arEmulated = true;
+      window.__arPos = { x: 3, y: 0, z: 3 };
+    });
+    await p2.waitForTimeout(500);
+    const wb = (await dsp('walk')).split(',').map(Number);
+    check((await dsp('arTrack')) === 'lost' && Math.abs(len(wb) - len(wa)) < 0.01, 'caméra : suivi perdu → la position reste la dernière connue');
+    await p2.evaluate(() => (window.__arEmulated = false));
+    await p2.evaluate(() => window.__arSession.end());
+    await p2.waitForTimeout(400);
+    check((await dsp('arTrack')) === '', 'fin du suivi par la caméra : retour au casque habituel');
+    await p2.close();
+  }
 } catch (e) {
   failures++;
   console.error(e);
