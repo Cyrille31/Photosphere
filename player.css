@@ -61,3 +61,12 @@
 .ps-scn-name small { opacity: .7; margin-left: 4px; }
 .ps-scn-share input { width: 100%; font-size: 12px; }
 .ps-scn-share[hidden] { display: none; }
+/* Pavé de déplacement dans la pièce (relief) : croix en bas à droite. */
+.ps-walk { position: absolute; right: 12px; bottom: calc(84px + env(safe-area-inset-bottom)); display: grid; grid-template-columns: repeat(3, 44px); grid-template-rows: repeat(3, 44px); gap: 4px; touch-action: none; user-select: none; -webkit-user-select: none; }
+.ps-walk .ps-btn { width: 44px; height: 44px; padding: 0; justify-content: center; font-size: 16px; opacity: .8; }
+.ps-walk [data-walk=f] { grid-column: 2; grid-row: 1; }
+.ps-walk [data-walk=l] { grid-column: 1; grid-row: 2; }
+.ps-walk [data-walk=home] { grid-column: 2; grid-row: 2; }
+.ps-walk [data-walk=r] { grid-column: 3; grid-row: 2; }
+.ps-walk [data-walk=b] { grid-column: 2; grid-row: 3; }
+.ps-walk[hidden], .ps-player.stereo .ps-walk { display: none; }
