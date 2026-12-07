@@ -195,13 +195,13 @@ export class PanoRenderer {
     gl.uniform4fv(u.uHot, flatHot);
     const scales = new Float32Array(MAX_HOTSPOTS).fill(1);
     (this.hotScales || []).forEach((v, i) => (scales[i] = v));
-    gl.uniform1fv(u.uHotScale, scales);
+    gl.uniform4fv(u.uHotScale4, scales);
     const colors = new Float32Array(MAX_HOTSPOTS * 4);
     (this.hotColors || []).forEach((c, i) => c && colors.set([c[0], c[1], c[2], 1], i * 4));
     gl.uniform4fv(u.uHotColor, colors);
     const depths = new Float32Array(MAX_HOTSPOTS);
     (this.hotDepths || []).forEach((v, i) => (depths[i] = v));
-    gl.uniform1fv(u.uHotDepth, depths);
+    gl.uniform4fv(u.uHotDepth4, depths);
     gl.uniform1i(u.uHotCount, this.hotspots.length);
     gl.uniform1i(u.uHotSel, frame.hotSel ?? -1);
     gl.uniform1f(u.uHotSize, frame.hotSize || 0.07);
