@@ -116,7 +116,11 @@ uniform vec4 uHot[${MAX_HOTSPOTS}];   // direction (xyz) et opacité (w) des lie
 uniform int uHotCount;
 uniform int uHotSel;
 uniform float uHotSize;
-uniform float uHotScale[${MAX_HOTSPOTS}]; // taille propre à chaque cible (plus petite quand elle est loin)
+// Taille propre à chaque cible (plus petite quand elle est loin) et sa distance (hauteurs d'objectif ;
+// 0 : posée sur le décor), 4 cibles par vecteur : les téléphones n'acceptent que 256 vecteurs de
+// paramètres (uniforms) par programme.
+uniform vec4 uHotScale4[${MAX_HOTSPOTS / 4}];
+uniform vec4 uHotDepth4[${MAX_HOTSPOTS / 4}];
 uniform float uDwell;
 uniform float uReticle;
 uniform float uHotRing; // rayon intérieur du cercle des cibles (fraction de leur taille)
@@ -124,8 +128,7 @@ uniform vec2 uRetDir; // direction (écran, y vers le haut) du lien le plus proc
 uniform vec3 uRetCol; // couleur de la flèche (celle de la cible : blanc dans la pièce, couleur de l'autre pièce)
 uniform vec2 uRetMini[8]; // flèches de couleur vers les autres pièces : direction
 uniform vec3 uRetMiniCol[8];
-uniform vec4 uHotColor[${MAX_HOTSPOTS}];
-uniform float uHotDepth[${MAX_HOTSPOTS}]; // distance de la cible (hauteurs d'objectif) ; 0 : posée sur le décor // couleur de chaque cible (rgb) ; w = 1 : lien vers une autre pièce
+uniform vec4 uHotColor[${MAX_HOTSPOTS}]; // couleur de chaque cible (rgb) ; w = 1 : lien vers une autre pièce
 uniform int uRetMiniN;
 uniform float uRetTan; // décalage horizontal du rond de visée (espace tangente) : il paraît à la distance de la cible
 uniform float uGrid;
@@ -319,12 +322,13 @@ void main() {
     float alpha = uHot[i].w;
     // Relief : la cible est vue à sa propre distance (là où l'autre photo a été prise), depuis l'œil.
     vec3 dv = dir;
-    if (reliefOn && uHotDepth[i] > 0.0) {
-      h = normalize(uHotDepth[i] * h - uEye);
+    float hd = uHotDepth4[i / 4][i % 4];
+    if (reliefOn && hd > 0.0) {
+      h = normalize(hd * h - uEye);
       dv = ray;
     }
     float ang = acos(clamp(dot(dv, h), -1.0, 1.0));
-    float s = uHotSize * uHotScale[i] * (i == uHotSel ? 1.25 : 1.0);
+    float s = uHotSize * uHotScale4[i / 4][i % 4] * (i == uHotSel ? 1.25 : 1.0);
     if (alpha > 0.003 && ang < s * 1.45) {
       float aa = max(pixAng * 1.5, 1e-5);
       float disc = 1.0 - smoothstep(s - aa, s, ang);
